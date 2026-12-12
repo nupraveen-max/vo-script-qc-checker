@@ -28,6 +28,8 @@ hiddenimports = [
     "clr",
     "clr_loader",
     "pythonnet",
+    "cffi",
+    "_cffi_backend",
 ]
 
 # Collect full package data, native DLLs, and submodules for critical runtime dependencies
