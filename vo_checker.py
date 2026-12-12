@@ -42,19 +42,92 @@ from pathlib import Path
 from typing import Any, BinaryIO, Dict, List, Optional, Tuple
 
 
+# Configure HuggingFace Hub BEFORE any faster_whisper / huggingface_hub import:
+# Disable Rust Xet / hf_transfer (which frequently hang behind corporate Windows proxies/firewalls)
+# and enforce explicit HTTP timeouts so downloads never hang silently.
+os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "0")
+os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+os.environ.setdefault("HF_HUB_ETAG_TIMEOUT", "30")
+os.environ.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "60")
+
+
+class _NullBinaryBuffer:
+    """Minimal binary buffer companion for _NullConsoleStream."""
+
+    closed = False
+
+    def write(self, data: bytes) -> int:
+        return len(data) if data is not None else 0
+
+    def flush(self) -> None:
+        return None
+
+    def isatty(self) -> bool:
+        return False
+
+    def writable(self) -> bool:
+        return True
+
+    def readable(self) -> bool:
+        return False
+
+
+class _NullConsoleStream(io.TextIOBase):
+    """
+    Full text-stream shim for PyInstaller --noconsole / GUI mode on Windows where
+    sys.stdout and sys.stderr are None. Implements write, flush, isatty, encoding,
+    errors, and buffer so huggingface_hub and tqdm never crash or deadlock.
+    """
+
+    encoding = "utf-8"
+    errors = "replace"
+    closed = False
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.buffer = _NullBinaryBuffer()
+
+    def write(self, s: Any) -> int:
+        if s is None:
+            return 0
+        if isinstance(s, (bytes, bytearray)):
+            return len(s)
+        return len(str(s))
+
+    def writelines(self, lines: Any) -> None:
+        return None
+
+    def flush(self) -> None:
+        return None
+
+    def isatty(self) -> bool:
+        return False
+
+    def writable(self) -> bool:
+        return True
+
+    def readable(self) -> bool:
+        return False
+
+
 def ensure_safe_stdio() -> None:
-    """Ensure sys.stdout and sys.stderr are writable streams in console-less GUI mode."""
-    if sys.stdout is None:
-        sys.stdout = open(os.devnull, "w", encoding="utf-8")
-    if sys.stderr is None:
-        sys.stderr = open(os.devnull, "w", encoding="utf-8")
+    """Ensure sys.stdout and sys.stderr are full writable streams in console-less GUI mode."""
+    if sys.stdout is None or not hasattr(sys.stdout, "write"):
+        sys.stdout = _NullConsoleStream()
+    if sys.stderr is None or not hasattr(sys.stderr, "write"):
+        sys.stderr = _NullConsoleStream()
+    if getattr(sys, "__stdout__", None) is None:
+        sys.__stdout__ = sys.stdout
+    if getattr(sys, "__stderr__", None) is None:
+        sys.__stderr__ = sys.stderr
 
 
 ensure_safe_stdio()
 
 APP_NAME = "VO Script QC Checker"
-APP_VERSION = "1.0.0"
-APP_BUILD = "01"
+APP_VERSION = "1.0.1"
+APP_BUILD = "02"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 
@@ -1164,16 +1237,63 @@ def compute_diff(
 
 
 # ---------------------------------------------------------------------------
-# Faster-Whisper Model Cache & Transcription Engine
+# Faster-Whisper Model Cache, Bundled Model Discovery & Transcription Engine
 # ---------------------------------------------------------------------------
 
 MODEL_CACHE: Dict[str, Any] = {}
 MODEL_LOCK = threading.Lock()
 
+MODEL_REPO_IDS: Dict[str, str] = {
+    "base.en": "Systran/faster-whisper-base.en",
+    "small.en": "Systran/faster-whisper-small.en",
+    "medium.en": "Systran/faster-whisper-medium.en",
+    "large-v3": "Systran/faster-whisper-large-v3",
+}
+
+MODEL_ALLOW_PATTERNS = [
+    "config.json",
+    "preprocessor_config.json",
+    "model.bin",
+    "tokenizer.json",
+    "vocabulary.*",
+]
+
+
+class JobCancelledError(Exception):
+    """Raised when a running model download or transcription job is cancelled by the user."""
+
 
 def get_cached_model_names() -> List[str]:
     with MODEL_LOCK:
         return list(MODEL_CACHE.keys())
+
+
+def find_bundled_model_dir(model_name: str) -> Optional[Path]:
+    """
+    Check for a pre-bundled faster-whisper model directory (e.g., models/base.en inside
+    PyInstaller's sys._MEIPASS, next to the executable, or next to vo_checker.py).
+    """
+    candidates: List[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "models" / model_name)
+    try:
+        candidates.append(Path(sys.executable).resolve().parent / "models" / model_name)
+    except Exception:
+        pass
+    try:
+        candidates.append(Path(__file__).resolve().parent / "models" / model_name)
+    except Exception:
+        pass
+
+    for path in candidates:
+        if path.is_dir() and (path / "model.bin").is_file():
+            return path
+    return None
+
+
+def get_bundled_model_names() -> List[str]:
+    return [name for name in SUPPORTED_MODELS if find_bundled_model_dir(name) is not None]
 
 
 def check_whisper_available() -> Tuple[bool, Optional[str]]:
@@ -1184,48 +1304,262 @@ def check_whisper_available() -> Tuple[bool, Optional[str]]:
         return False, str(exc)
 
 
-def load_whisper_model(model_name: str, progress_cb=None):
+def _make_download_tqdm_class(
+    model_name: str,
+    progress_cb=None,
+    cancel_event: Optional[threading.Event] = None,
+):
+    """
+    Build a tqdm-compatible progress class for huggingface_hub.snapshot_download that
+    streams live download percentage & MB progress (mapped 5% -> 35%) into the UI and
+    immediately aborts if cancel_event is triggered.
+    """
+    try:
+        from tqdm.auto import tqdm as _BaseTqdm
+    except Exception:
+        _BaseTqdm = None
+
+    last_emit = [0.0]
+
+    def _emit_progress(done_bytes: float, total_bytes: float) -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise JobCancelledError("Model download cancelled by user.")
+        if not progress_cb or not total_bytes or total_bytes <= 0:
+            return
+        now = time.monotonic()
+        ratio = min(1.0, max(0.0, done_bytes / total_bytes))
+        if ratio < 1.0 and (now - last_emit[0]) < 0.2:
+            return
+        last_emit[0] = now
+        done_mb = done_bytes / (1024 * 1024)
+        total_mb = total_bytes / (1024 * 1024)
+        pct = 5 + int(ratio * 30)  # 5% -> 35%
+        progress_cb(
+            "loading_model",
+            f"Downloading {model_name}: {int(ratio * 100)}% ({done_mb:.0f} / {total_mb:.0f} MB)...",
+            pct,
+        )
+
+    if _BaseTqdm is not None:
+
+        class _LiveDownloadTqdm(_BaseTqdm):
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                # Never write progress bars to console in GUI mode
+                kwargs["disable"] = False
+                kwargs["file"] = _NullConsoleStream()
+                # huggingface_hub may pass 'name' kwarg; strip unknown kwargs safely
+                kwargs.pop("name", None)
+                super().__init__(*args, **kwargs)
+                self._is_byte_bar = (
+                    str(kwargs.get("unit", "")).upper().startswith("B")
+                    or (self.total is not None and self.total >= 1_000_000)
+                )
+                if cancel_event is not None and cancel_event.is_set():
+                    raise JobCancelledError("Model download cancelled by user.")
+
+            def update(self, n: Any = 1) -> Any:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise JobCancelledError("Model download cancelled by user.")
+                res = super().update(n)
+                if self._is_byte_bar and self.total and self.total > 0:
+                    _emit_progress(float(self.n), float(self.total))
+                return res
+
+        return _LiveDownloadTqdm
+
+    class _FallbackTqdm:
+        _lock = threading.RLock()
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self.total = kwargs.get("total")
+            self.n = kwargs.get("initial", 0) or 0
+            self.desc = kwargs.get("desc", "")
+            self.disable = kwargs.get("disable", False)
+            self._is_byte_bar = (
+                str(kwargs.get("unit", "")).upper().startswith("B")
+                or (self.total is not None and self.total >= 1_000_000)
+            )
+            if cancel_event is not None and cancel_event.is_set():
+                raise JobCancelledError("Model download cancelled by user.")
+
+        @classmethod
+        def get_lock(cls):
+            return cls._lock
+
+        @classmethod
+        def set_lock(cls, lock) -> None:
+            cls._lock = lock
+
+        def update(self, n: float = 1) -> None:
+            if cancel_event is not None and cancel_event.is_set():
+                raise JobCancelledError("Model download cancelled by user.")
+            self.n += n
+            if self._is_byte_bar and self.total and self.total > 0:
+                _emit_progress(float(self.n), float(self.total))
+
+        def set_description(self, desc: str = "", refresh: bool = True) -> None:
+            self.desc = desc
+
+        def refresh(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info: Any) -> None:
+            self.close()
+
+    return _FallbackTqdm
+
+
+def resolve_model_local_path(
+    model_name: str,
+    progress_cb=None,
+    cancel_event: Optional[threading.Event] = None,
+) -> str:
+    """
+    Resolve a local directory containing model.bin for model_name:
+      1. Pre-bundled offline directory (sys._MEIPASS/models/<model_name> or ./models/<model_name>)
+      2. Existing HuggingFace local cache (zero network round-trip)
+      3. Standard HTTPS huggingface_hub.snapshot_download (Xet/hf_transfer disabled) with
+         live 5% -> 35% MB progress and cancellation support.
+    """
+    if cancel_event is not None and cancel_event.is_set():
+        raise JobCancelledError("Cancelled by user.")
+
+    # 1. Check pre-bundled offline model directory first (instant offline run on Windows)
+    bundled_dir = find_bundled_model_dir(model_name)
+    if bundled_dir is not None:
+        if progress_cb:
+            progress_cb("loading_model", f"Loading bundled offline model {model_name}...", 25)
+        return str(bundled_dir)
+
+    repo_id = MODEL_REPO_IDS.get(model_name)
+    if not repo_id:
+        return model_name
+
+    # Re-assert safe non-Xet HTTPS download environment before importing huggingface_hub
+    os.environ["HF_HUB_DISABLE_XET"] = "1"
+    os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "0"
+    os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+    os.environ.setdefault("HF_HUB_ETAG_TIMEOUT", "30")
+    os.environ.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "60")
+
+    try:
+        from huggingface_hub import snapshot_download
+    except ImportError as exc:
+        raise RuntimeError(f"huggingface_hub is required to download {model_name}: {exc}") from exc
+
+    # 2. Check if already cached locally in HF cache (instant, works offline)
+    try:
+        cached_path = snapshot_download(
+            repo_id=repo_id,
+            allow_patterns=MODEL_ALLOW_PATTERNS,
+            local_files_only=True,
+        )
+        if cached_path and (Path(cached_path) / "model.bin").is_file():
+            if progress_cb:
+                progress_cb("loading_model", f"Found locally cached {model_name}; loading into memory...", 28)
+            return cached_path
+    except Exception:
+        pass
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise JobCancelledError("Model download cancelled by user.")
+
+    # 3. Download via standard HTTPS with live MB progress (5% -> 35%)
+    size_hint = SUPPORTED_MODELS[model_name]["size"]
+    if progress_cb:
+        progress_cb(
+            "loading_model",
+            f"Downloading {model_name} ({size_hint}) over HTTPS (first run only)...",
+            6,
+        )
+
+    tqdm_cls = _make_download_tqdm_class(
+        model_name=model_name,
+        progress_cb=progress_cb,
+        cancel_event=cancel_event,
+    )
+    try:
+        local_dir = snapshot_download(
+            repo_id=repo_id,
+            allow_patterns=MODEL_ALLOW_PATTERNS,
+            tqdm_class=tqdm_cls,
+            local_files_only=False,
+        )
+    except JobCancelledError:
+        raise
+    except Exception as exc:
+        raise RuntimeError(
+            f"Failed to download Whisper model '{model_name}' from HuggingFace ({type(exc).__name__}: {exc}). "
+            "Check your internet/proxy settings, or select the bundled offline 'base.en' model."
+        ) from exc
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise JobCancelledError("Model download cancelled by user.")
+
+    return local_dir
+
+
+def load_whisper_model(
+    model_name: str,
+    progress_cb=None,
+    cancel_event: Optional[threading.Event] = None,
+):
     """Load and cache a faster-whisper WhisperModel on CPU with compute_type='int8'."""
+    ensure_safe_stdio()
     if model_name not in SUPPORTED_MODELS:
         raise ValueError(f"Unsupported model '{model_name}'. Choose from: {', '.join(SUPPORTED_MODELS)}")
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise JobCancelledError("Cancelled by user.")
 
     with MODEL_LOCK:
         if model_name in MODEL_CACHE:
             if progress_cb:
-                progress_cb("loading_model", f"Using cached {model_name} model in memory...", 15)
+                progress_cb("loading_model", f"Using cached {model_name} model in memory...", 35)
             return MODEL_CACHE[model_name]
-
-    if progress_cb:
-        size_hint = SUPPORTED_MODELS[model_name]["size"]
-        progress_cb(
-            "loading_model",
-            f"Loading {model_name} ({size_hint}). First run downloads the model locally — please wait...",
-            10,
-        )
 
     try:
         from faster_whisper import WhisperModel
-    except ImportError as exc:
+    except Exception as exc:
         raise RuntimeError(
-            "faster-whisper is not installed in this Python environment. "
-            "Please run via Start_Mac.command / Start_Windows.bat to complete setup."
+            f"Could not import faster-whisper ({type(exc).__name__}: {exc}). "
+            "Please reinstall or run via Start_Mac.command / Start_Windows.bat."
         ) from exc
 
-    os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
-    cpu_threads = max(1, min(os.cpu_count() or 4, 8))
-
-    model = WhisperModel(
-        model_name,
-        device="cpu",
-        compute_type="int8",
-        cpu_threads=cpu_threads,
+    local_model_path = resolve_model_local_path(
+        model_name=model_name,
+        progress_cb=progress_cb,
+        cancel_event=cancel_event,
     )
+
+    if progress_cb:
+        progress_cb("loading_model", f"Initializing {model_name} on CPU (int8)...", 36)
+
+    cpu_threads = max(1, min(os.cpu_count() or 4, 8))
+    try:
+        model = WhisperModel(
+            local_model_path,
+            device="cpu",
+            compute_type="int8",
+            cpu_threads=cpu_threads,
+            local_files_only=True,
+        )
+    except Exception as exc:
+        raise RuntimeError(
+            f"Failed to initialize Whisper model '{model_name}' on CPU ({type(exc).__name__}: {exc})."
+        ) from exc
 
     with MODEL_LOCK:
         MODEL_CACHE[model_name] = model
 
     if progress_cb:
-        progress_cb("loading_model", f"Model {model_name} ready.", 25)
+        progress_cb("loading_model", f"Model {model_name} ready.", 38)
     return model
 
 
@@ -1233,12 +1567,16 @@ def transcribe_audio_file(
     audio_path: str,
     model_name: str,
     progress_cb=None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> Dict[str, Any]:
-    """Run faster-whisper transcription with word timestamps and live segment progress."""
-    model = load_whisper_model(model_name, progress_cb=progress_cb)
+    """Run faster-whisper transcription with word timestamps, live progress, and cancel support."""
+    model = load_whisper_model(model_name, progress_cb=progress_cb, cancel_event=cancel_event)
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise JobCancelledError("Cancelled by user.")
 
     if progress_cb:
-        progress_cb("transcribing", "Starting audio transcription (VAD + word timestamps)...", 28)
+        progress_cb("transcribing", "Starting audio transcription (VAD + word timestamps)...", 40)
 
     segments_gen, info = model.transcribe(
         audio_path,
@@ -1255,6 +1593,9 @@ def transcribe_audio_file(
     transcript_parts: List[str] = []
 
     for segment in segments_gen:
+        if cancel_event is not None and cancel_event.is_set():
+            raise JobCancelledError("Transcription cancelled by user.")
+
         seg_text = (segment.text or "").strip()
         if seg_text:
             transcript_parts.append(seg_text)
@@ -1269,7 +1610,6 @@ def transcribe_audio_file(
                     }
                 )
         elif seg_text:
-            # Fallback if a segment somehow had no word list
             raw_words.append(
                 {
                     "word": seg_text,
@@ -1280,7 +1620,7 @@ def transcribe_audio_file(
 
         if progress_cb and duration > 0:
             ratio = min(1.0, max(0.0, float(segment.end) / duration))
-            pct = 28 + int(ratio * 67)  # 28% -> 95%
+            pct = 40 + int(ratio * 55)  # 40% -> 95%
             progress_cb(
                 "transcribing",
                 f"Transcribing audio: {format_timestamp(segment.end)} / {format_timestamp(duration)} ({int(ratio * 100)}%)",
@@ -1679,10 +2019,12 @@ class JobManager:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._jobs: Dict[str, Dict[str, Any]] = {}
+        self._cancel_events: Dict[str, threading.Event] = {}
 
     def create(self) -> str:
         job_id = uuid.uuid4().hex[:12]
         with self._lock:
+            self._cancel_events[job_id] = threading.Event()
             self._jobs[job_id] = {
                 "job_id": job_id,
                 "status": "running",
@@ -1699,12 +2041,32 @@ class JobManager:
                 oldest = sorted(self._jobs.items(), key=lambda kv: kv[1]["started_at"])[:-20]
                 for old_id, _ in oldest:
                     self._jobs.pop(old_id, None)
+                    self._cancel_events.pop(old_id, None)
         return job_id
+
+    def get_cancel_event(self, job_id: str) -> Optional[threading.Event]:
+        with self._lock:
+            return self._cancel_events.get(job_id)
+
+    def cancel(self, job_id: str) -> bool:
+        with self._lock:
+            ev = self._cancel_events.get(job_id)
+            job = self._jobs.get(job_id)
+            if not job:
+                return False
+            if ev is not None:
+                ev.set()
+            if job["status"] == "running":
+                job["status"] = "cancelled"
+                job["stage"] = "cancelled"
+                job["message"] = "Cancelled by user."
+                job["elapsed_seconds"] = round(time.time() - job["started_at"], 1)
+            return True
 
     def update(self, job_id: str, stage: str, message: str, progress: int) -> None:
         with self._lock:
             job = self._jobs.get(job_id)
-            if job:
+            if job and job["status"] == "running":
                 job["stage"] = stage
                 job["message"] = message
                 job["progress"] = max(0, min(100, progress))
@@ -1713,7 +2075,7 @@ class JobManager:
     def complete(self, job_id: str, result: Dict[str, Any]) -> None:
         with self._lock:
             job = self._jobs.get(job_id)
-            if job:
+            if job and job["status"] != "cancelled":
                 job["status"] = "done"
                 job["stage"] = "done"
                 job["message"] = "QC check complete!"
@@ -1724,7 +2086,7 @@ class JobManager:
     def fail(self, job_id: str, error_msg: str) -> None:
         with self._lock:
             job = self._jobs.get(job_id)
-            if job:
+            if job and job["status"] != "cancelled":
                 job["status"] = "error"
                 job["stage"] = "error"
                 job["message"] = error_msg
@@ -2516,7 +2878,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
       <div>
         <div class="brand-title-row">
           <h1>VO Script QC Checker</h1>
-          <button type="button" class="version-pill" id="versionPill" aria-haspopup="dialog" title="About VO Script QC Checker">v1.0.0</button>
+          <button type="button" class="version-pill" id="versionPill" aria-haspopup="dialog" title="About VO Script QC Checker">v1.0.1</button>
         </div>
         <div class="brand-sub">Offline e-learning voiceover accuracy verification powered by faster-whisper</div>
       </div>
@@ -2534,7 +2896,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
       <div class="modal-logo">VO</div>
       <h2 class="modal-title" id="aboutModalTitle">VO Script QC Checker</h2>
       <p class="modal-subtitle">Local AI-assisted voiceover &amp; script validation tool</p>
-      <div class="modal-version">Version 1.0.0 · Build 01</div>
+      <div class="modal-version">Version 1.0.1 · Build 02</div>
       <div class="modal-credits">
         <div><strong>Developed by Praveen Nu</strong></div>
         <div class="org">Ansrsource India Pvt Ltd</div>
@@ -2618,7 +2980,10 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <section class="card progress-card" id="progressCard">
       <div class="progress-header">
         <span id="progressStageText">Starting QC check...</span>
-        <span id="progressPercentText">0%</span>
+        <div style="display:flex; align-items:center; gap:10px;">
+          <span id="progressPercentText">0%</span>
+          <button class="btn-danger-ghost" id="cancelBtn" type="button" title="Cancel current download or transcription">Cancel</button>
+        </div>
       </div>
       <div class="progress-track">
         <div class="progress-fill" id="progressFill"></div>
@@ -2629,6 +2994,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
       </div>
     </section>
 
+    <div id="runInfoBox" class="alert alert-info hidden"></div>
     <div id="runErrorBox" class="alert alert-err hidden"></div>
 
     <!-- Results Dashboard -->
@@ -2784,6 +3150,20 @@ INDEX_HTML = r"""<!DOCTYPE html>
             "Close this window and launch via <strong>Start_Mac.command</strong> / <strong>VO Script QC Checker.app</strong> or <strong>Start_Windows.bat</strong>.";
           $("engineStatusPill").innerHTML = '<span class="dot warn"></span> faster-whisper missing';
         }
+        if (data.bundled_models && data.bundled_models.length > 0) {
+          const select = $("modelSelect");
+          let alreadySet = select.dataset.bundledApplied === "1";
+          data.bundled_models.forEach((mName) => {
+            const opt = select.querySelector(`option[value="${mName}"]`);
+            if (opt && !opt.textContent.includes("Bundled Offline")) {
+              opt.textContent = `${mName} (Bundled Offline Ready — instant, no download)`;
+            }
+          });
+          if (!alreadySet && data.bundled_models.includes("base.en")) {
+            select.value = "base.en";
+            select.dataset.bundledApplied = "1";
+          }
+        }
         if (data.cached_models && data.cached_models.length > 0) {
           $("cachedModelsPill").textContent = "In RAM: " + data.cached_models.join(", ");
           $("cachedModelsPill").classList.remove("hidden");
@@ -2907,8 +3287,11 @@ INDEX_HTML = r"""<!DOCTYPE html>
     $("runBtn").addEventListener("click", async () => {
       if (state.pollTimer) clearInterval(state.pollTimer);
       $("runErrorBox").classList.add("hidden");
+      $("runInfoBox").classList.add("hidden");
       $("resultsSection").classList.remove("active");
       $("progressCard").classList.add("active");
+      $("cancelBtn").disabled = false;
+      $("cancelBtn").textContent = "Cancel";
       $("runBtn").disabled = true;
       $("progressFill").style.width = "5%";
       $("progressPercentText").textContent = "5%";
@@ -2940,6 +3323,24 @@ INDEX_HTML = r"""<!DOCTYPE html>
       }
     });
 
+    // Cancel running download or transcription
+    $("cancelBtn").addEventListener("click", async () => {
+      if (!state.currentJobId) return;
+      $("cancelBtn").disabled = true;
+      $("cancelBtn").textContent = "Cancelling...";
+      try {
+        await fetch(`/api/jobs/${state.currentJobId}/cancel`, { method: "POST" });
+      } catch (e) {}
+      if (state.pollTimer) {
+        clearInterval(state.pollTimer);
+        state.pollTimer = null;
+      }
+      $("progressCard").classList.remove("active");
+      $("runInfoBox").textContent = "QC check cancelled. You can choose another model (such as bundled base.en) or run again.";
+      $("runInfoBox").classList.remove("hidden");
+      updateRunReady();
+    });
+
     function pollJob(jobId) {
       state.pollTimer = setInterval(async () => {
         try {
@@ -2961,6 +3362,13 @@ INDEX_HTML = r"""<!DOCTYPE html>
             state.currentResult = job.result;
             renderResults(job.result);
             fetchHealth();
+            updateRunReady();
+          } else if (job.status === "cancelled") {
+            clearInterval(state.pollTimer);
+            state.pollTimer = null;
+            $("progressCard").classList.remove("active");
+            $("runInfoBox").textContent = job.message || "QC check cancelled.";
+            $("runInfoBox").classList.remove("hidden");
             updateRunReady();
           } else if (job.status === "error") {
             clearInterval(state.pollTimer);
@@ -3274,6 +3682,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
       $("scriptPreviewBox").classList.add("hidden");
       $("scriptParseError").classList.add("hidden");
       $("scriptParseWarn").classList.add("hidden");
+      $("runInfoBox").classList.add("hidden");
       $("runErrorBox").classList.add("hidden");
       $("progressCard").classList.remove("active");
       $("resultsSection").classList.remove("active");
@@ -3342,11 +3751,16 @@ def _run_analysis_job(
         def _progress(stage: str, msg: str, pct: int) -> None:
             JOBS.update(job_id, stage, msg, pct)
 
+        cancel_event = JOBS.get_cancel_event(job_id)
         transcription = transcribe_audio_file(
             audio_path=temp_audio_path,
             model_name=model_name,
             progress_cb=_progress,
+            cancel_event=cancel_event,
         )
+
+        if cancel_event is not None and cancel_event.is_set():
+            raise JobCancelledError("Cancelled by user.")
 
         JOBS.update(job_id, "diffing", "Comparing script against VO transcript...", 97)
 
@@ -3374,9 +3788,11 @@ def _run_analysis_job(
             "inline_segments": diff_result["inline_segments"],
         }
         JOBS.complete(job_id, full_result)
+    except JobCancelledError:
+        JOBS.cancel(job_id)
     except Exception as exc:
         traceback.print_exc()
-        JOBS.fail(job_id, str(exc))
+        JOBS.fail(job_id, f"{type(exc).__name__}: {exc}")
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
 
@@ -3449,9 +3865,11 @@ class VOQCHandler(BaseHTTPRequestHandler):
                     "status": "ok",
                     "app": APP_NAME,
                     "version": APP_VERSION,
+                    "build": APP_BUILD,
                     "whisper_available": whisper_ok,
                     "whisper_error": whisper_err,
                     "cached_models": get_cached_model_names(),
+                    "bundled_models": get_bundled_model_names(),
                     "models": SUPPORTED_MODELS,
                     "default_model": DEFAULT_MODEL,
                 }
@@ -3484,6 +3902,15 @@ class VOQCHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+
+        if path.startswith("/api/jobs/") and path.endswith("/cancel"):
+            job_id = path[len("/api/jobs/") : -len("/cancel")].strip("/")
+            ok = JOBS.cancel(job_id)
+            if not ok:
+                self._send_json({"error": "Job not found."}, status=HTTPStatus.NOT_FOUND)
+                return
+            self._send_json({"status": "cancelled", "job_id": job_id})
+            return
 
         if path == "/api/shutdown":
             self._send_json({"status": "shutting_down"})

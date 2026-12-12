@@ -464,24 +464,30 @@ class TestVOScriptQCChecker(unittest.TestCase):
         self.assertEqual(status, 200)
         html_text = body.decode("utf-8")
 
-        # Version pill next to header title
+        # Version pill next to header title (v1.0.1)
         self.assertIn('id="versionPill"', html_text)
-        self.assertIn(">v1.0.0<", html_text)
+        self.assertIn(">v1.0.1<", html_text)
         # Hidden About modal dialog with required metadata & credits
         self.assertIn('id="aboutModal"', html_text)
         self.assertIn("display: none;", html_text)
         self.assertIn("rgba(0, 0, 0, 0.55)", html_text)
         self.assertIn("VO Script QC Checker", html_text)
         self.assertIn("Local AI-assisted voiceover &amp; script validation tool", html_text)
-        self.assertIn("Version 1.0.0 · Build 01", html_text)
+        self.assertIn("Version 1.0.1 · Build 02", html_text)
         self.assertIn("Developed by Praveen Nu", html_text)
         self.assertIn("Ansrsource India Pvt Ltd", html_text)
         self.assertIn('id="aboutCloseBtn"', html_text)
+        # Progress card Cancel button
+        self.assertIn('id="cancelBtn"', html_text)
         # Toggle for minor spacing/number differences (off by default — no 'checked' attr)
         self.assertIn('<input type="checkbox" id="toggleMinorFormatting" />', html_text)
 
-    def test_safe_stdio_fallback_when_none(self) -> None:
+    def test_safe_stdio_fallback_and_hf_env(self) -> None:
+        import os
         import sys
+
+        self.assertEqual(os.environ.get("HF_HUB_DISABLE_XET"), "1")
+        self.assertEqual(os.environ.get("HF_HUB_ENABLE_HF_TRANSFER"), "0")
 
         orig_out, orig_err = sys.stdout, sys.stderr
         try:
@@ -490,15 +496,67 @@ class TestVOScriptQCChecker(unittest.TestCase):
             vc.ensure_safe_stdio()
             self.assertIsNotNone(sys.stdout)
             self.assertIsNotNone(sys.stderr)
-            sys.stdout.write("ok")
-            sys.stderr.write("ok")
+            self.assertFalse(sys.stdout.isatty())
+            self.assertFalse(sys.stderr.isatty())
+            self.assertEqual(sys.stdout.encoding, "utf-8")
+            self.assertEqual(sys.stderr.errors, "replace")
+            self.assertEqual(sys.stdout.write("hello"), 5)
+            self.assertEqual(sys.stdout.buffer.write(b"bytes"), 5)
+            sys.stdout.flush()
+            sys.stderr.flush()
         finally:
-            if sys.stdout not in (None, orig_out):
-                sys.stdout.close()
-            if sys.stderr not in (None, orig_err):
-                sys.stderr.close()
             sys.stdout = orig_out
             sys.stderr = orig_err
+
+    def test_bundled_model_discovery_download_progress_and_cancel(self) -> None:
+        import sys
+        import tempfile
+        from pathlib import Path
+
+        # 1. Bundled model discovery via sys._MEIPASS/models/base.en
+        with tempfile.TemporaryDirectory() as tmp:
+            model_dir = Path(tmp) / "models" / "base.en"
+            model_dir.mkdir(parents=True)
+            (model_dir / "model.bin").write_bytes(b"fake-ct2-model")
+
+            orig_meipass = getattr(sys, "_MEIPASS", None)
+            try:
+                sys._MEIPASS = tmp
+                found = vc.find_bundled_model_dir("base.en")
+                self.assertIsNotNone(found)
+                self.assertEqual(found.resolve(), model_dir.resolve())
+                self.assertIn("base.en", vc.get_bundled_model_names())
+            finally:
+                if orig_meipass is None:
+                    delattr(sys, "_MEIPASS")
+                else:
+                    sys._MEIPASS = orig_meipass
+
+        # 2. Custom tqdm_class live MB progress (5% -> 35%) + cancellation
+        updates = []
+        cancel_ev = threading.Event()
+        tqdm_cls = vc._make_download_tqdm_class(
+            "medium.en",
+            progress_cb=lambda stage, msg, pct: updates.append((stage, msg, pct)),
+            cancel_event=cancel_ev,
+        )
+        total_bytes = 100 * 1024 * 1024  # 100 MB
+        with tqdm_cls(total=total_bytes, unit="B", desc="model.bin") as bar:
+            bar.update(50 * 1024 * 1024)
+            self.assertTrue(any("50%" in msg and "MB" in msg for _, msg, _ in updates))
+            self.assertTrue(any(5 <= pct <= 35 for _, _, pct in updates))
+            cancel_ev.set()
+            with self.assertRaises(vc.JobCancelledError):
+                bar.update(1024)
+
+        # 3. HTTP POST /api/jobs/<job_id>/cancel endpoint
+        job_id = vc.JOBS.create()
+        status, _, body = self._invoke_handler("POST", f"/api/jobs/{job_id}/cancel")
+        self.assertEqual(status, 200)
+        data = json.loads(body.decode("utf-8"))
+        self.assertEqual(data["status"], "cancelled")
+        self.assertEqual(vc.JOBS.get(job_id)["status"], "cancelled")
+        self.assertTrue(vc.JOBS.get_cancel_event(job_id).is_set())
 
     def test_timestamp_formatting(self) -> None:
         self.assertEqual(vc.format_timestamp(0.0), "[00:00.0]")

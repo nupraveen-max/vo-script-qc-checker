@@ -3,9 +3,11 @@
 PyInstaller GUI Spec for VO Script QC Checker (Windows --onedir, console=False).
 Bundles vo_checker.py, faster-whisper (including Silero VAD ONNX assets), ctranslate2,
 av (PyAV FFmpeg DLLs), onnxruntime, pywebview (WebView2 / pythonnet / clr_loader),
-and all native runtime DLLs so teammates get a zero-console native desktop app.
+Microsoft Visual C++ runtime DLLs, and any pre-downloaded offline models (models/base.en).
 """
 
+import os
+import sys
 from pathlib import Path
 from PyInstaller.utils.hooks import collect_all, collect_submodules
 
@@ -22,6 +24,8 @@ hiddenimports = [
     "onnxruntime",
     "tokenizers",
     "huggingface_hub",
+    "tqdm",
+    "tqdm.auto",
     "webview",
     "webview.platforms.edgechromium",
     "webview.platforms.winforms",
@@ -40,6 +44,7 @@ for pkg in (
     "onnxruntime",
     "tokenizers",
     "huggingface_hub",
+    "tqdm",
     "webview",
     "clr_loader",
     "pythonnet",
@@ -50,7 +55,6 @@ for pkg in (
         binaries += pkg_bins
         hiddenimports += pkg_hidden
     except Exception:
-        # Optional platform-specific package fallback
         pass
 
 for sub_pkg in ("webview", "faster_whisper", "av"):
@@ -58,6 +62,27 @@ for sub_pkg in ("webview", "faster_whisper", "av"):
         hiddenimports += collect_submodules(sub_pkg)
     except Exception:
         pass
+
+# Bundle pre-downloaded offline Whisper models (e.g., models/base.en) into sys._MEIPASS/models/
+models_dir = ROOT_DIR / "models"
+if models_dir.is_dir():
+    for file_path in sorted(models_dir.rglob("*")):
+        if file_path.is_file():
+            rel_parent = file_path.relative_to(ROOT_DIR).parent.as_posix()
+            datas.append((str(file_path), rel_parent))
+
+# Bundle Microsoft Visual C++ Redistributable DLLs so clean Windows PCs load ctranslate2/onnxruntime reliably
+msvc_search_dirs = [
+    Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32",
+    Path(sys.base_prefix),
+    Path(sys.exec_prefix),
+]
+for dll_name in ("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll"):
+    for search_dir in msvc_search_dirs:
+        candidate = search_dir / dll_name
+        if candidate.is_file():
+            binaries.append((str(candidate), "."))
+            break
 
 a = Analysis(
     [str(ROOT_DIR / "vo_checker.py")],

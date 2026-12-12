@@ -17,6 +17,9 @@ jobs:
     env:
       PYTHONUTF8: "1"
       PIP_DISABLE_PIP_VERSION_CHECK: "1"
+      HF_HUB_DISABLE_XET: "1"
+      HF_HUB_ENABLE_HF_TRANSFER: "0"
+      HF_HUB_DISABLE_SYMLINKS_WARNING: "1"
 
     steps:
       - name: Checkout repository
@@ -32,7 +35,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install faster-whisper pywebview pyinstaller pillow
-          python -c "import faster_whisper, webview, av, ctranslate2, onnxruntime, PIL; print('All Windows dependencies imported cleanly.')"
+          python -c "import faster_whisper, webview, av, ctranslate2, onnxruntime, huggingface_hub, tqdm, PIL; print('All Windows dependencies imported cleanly.')"
 
       - name: Run unit test suite
         shell: pwsh
@@ -46,6 +49,15 @@ jobs:
             python windows/generate_ico.py
           }
 
+      - name: Pre-download compact base.en Whisper model for instant offline run
+        shell: pwsh
+        run: |
+          python -c "from huggingface_hub import snapshot_download; snapshot_download('Systran/faster-whisper-base.en', local_dir='models/base.en', allow_patterns=['config.json', 'preprocessor_config.json', 'model.bin', 'tokenizer.json', 'vocabulary.*'])"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path "models/base.en/model.bin")) {
+            throw "Expected models/base.en/model.bin was not downloaded."
+          }
+
       - name: Build console-free GUI bundle with PyInstaller
         shell: pwsh
         run: |
@@ -53,6 +65,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Test-Path "dist/VO Script QC Checker/VO Script QC Checker.exe")) {
             throw "Expected PyInstaller executable was not created."
+          }
+          if (-not (Test-Path "dist/VO Script QC Checker/_internal/models/base.en/model.bin")) {
+            throw "Expected bundled models/base.en/model.bin inside PyInstaller _internal directory."
           }
 
       - name: Compile Inno Setup 6 installer (VO-Script-QC-Setup.exe)

@@ -4,7 +4,7 @@
 ; =============================================================================
 
 #define MyAppName "VO Script QC Checker"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.0.1"
 #define MyAppPublisher "Ansrsource India Pvt Ltd"
 #define MyAppExeName "VO Script QC Checker.exe"
 
