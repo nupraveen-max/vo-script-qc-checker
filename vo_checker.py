@@ -126,8 +126,8 @@ def ensure_safe_stdio() -> None:
 ensure_safe_stdio()
 
 APP_NAME = "VO Script QC Checker"
-APP_VERSION = "1.0.1"
-APP_BUILD = "02"
+APP_VERSION = "1.0.2"
+APP_BUILD = "03"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 
@@ -297,6 +297,7 @@ class ScriptParseResult:
     filename: str = ""
     rows_extracted: int = 0
     tables_matched: int = 0
+    layout_mode: str = ""  # "vsb_table", "talking_head", or ""
     skipped_banners: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
 
@@ -527,12 +528,119 @@ def _is_section_banner_row(
     return False
 
 
+# Talking-head / narrative script non-spoken title, section header & cue matchers
+TALKING_HEAD_TITLE_RE = re.compile(
+    r"^(?:\(?[A-Z]+\)?\s*VIDEO\s*\||.*\(\d+(?:\.\d+)?\s*min(?:s|utes?)?\)\s*$)",
+    re.IGNORECASE,
+)
+STAGE_DIRECTION_RE = re.compile(r"^(?:\[[^\]]+\]|\([^)]+\))$")
+TALKING_HEAD_SECTION_LABELS = BANNER_KEYWORDS | {
+    "note",
+    "notes",
+    "visuals",
+    "voice actor notes",
+    "vo notes",
+    "pronunciation notes",
+    "production notes",
+    "lower third",
+    "on screen text",
+    "on-screen text",
+    "talking head",
+    "talking-head",
+}
+TALKING_HEAD_TIMED_HEADER_RE = re.compile(
+    r"^(?:hook|body|wrap[\s\-]?up|intro|introduction|outro|conclusion|key takeaways|takeaways|"
+    r"cta|call to action|b[\s\-]?roll|visuals?|notes?|summary|recap|overview|closing|opening)"
+    r"(?:\s*\(\s*\d+[:.\d]*\s*(?:s|sec|secs|m|min|mins|minutes?)?\s*\)|\s*[:\-–—]\s*\d.*)?$",
+    re.IGNORECASE,
+)
+
+
+def _get_paragraph_style(p_elem: ET.Element) -> str:
+    """Return the Word paragraph style name (e.g. 'Heading1', 'Title', 'Normal') if present."""
+    p_pr = p_elem.find(f"{W_TAG}pPr")
+    if p_pr is not None:
+        p_style = p_pr.find(f"{W_TAG}pStyle")
+        if p_style is not None:
+            return (p_style.attrib.get(f"{W_TAG}val") or p_style.attrib.get("val") or "").strip()
+    return ""
+
+
+def _is_heading_style(style_val: str) -> bool:
+    s = style_val.strip().lower()
+    if not s:
+        return False
+    return s.startswith("heading") or s in ("title", "subtitle")
+
+
+def _is_non_spoken_narrative_line(text: str, style_val: str = "") -> bool:
+    """
+    Return True for non-spoken titles, section labels, stage directions, or short
+    Word Heading paragraphs in talking-head / narrative .docx scripts.
+    Always preserves genuine spoken sentences (including short ones ending with .?!).
+    """
+    single_line = re.sub(r"\s+", " ", text.translate(SMART_QUOTES_MAP)).strip()
+    if not single_line:
+        return True
+
+    # 1. Top title / category banners (e.g. "(WHY) VIDEO | ... (4 min)")
+    if TALKING_HEAD_TITLE_RE.match(single_line):
+        return True
+
+    # 2. Pure bracketed or parenthetical stage directions (e.g. "[Cut to B-roll]", "(Pause)")
+    if STAGE_DIRECTION_RE.match(single_line):
+        return True
+
+    # 3. Standalone section labels (e.g. "Hook", "Body", "Wrap-Up", "Key Takeaways", "CTA", "Notes")
+    clean_label = re.sub(r"^[\[\(\{\-\*•—–:\s]+|[\]\)\}\-\*•—–:\s]+$", "", single_line).strip()
+    clean_lower = clean_label.lower()
+    if clean_lower in TALKING_HEAD_SECTION_LABELS:
+        return True
+    if TALKING_HEAD_TIMED_HEADER_RE.match(clean_label):
+        return True
+
+    # 4. Short Word Heading paragraphs (<= 3 words without terminal sentence punctuation .?!)
+    has_terminal_punct = bool(re.search(r'[.?!]["\')\]]*$', single_line))
+    words = single_line.split()
+    if _is_heading_style(style_val) and len(words) <= 3 and not has_terminal_punct:
+        return True
+
+    # Keep all genuine spoken paragraphs (including short sentences like "It's the data.")
+    return False
+
+
+def _iter_body_paragraphs(body: ET.Element) -> List[ET.Element]:
+    """
+    Collect body-level <w:p> elements in document order (direct body children and
+    paragraphs inside top-level content controls <w:sdt>), excluding paragraphs inside tables.
+    """
+    paragraphs: List[ET.Element] = []
+
+    def _collect(container: ET.Element) -> None:
+        for child in container:
+            if child.tag == f"{W_TAG}p":
+                paragraphs.append(child)
+            elif child.tag == f"{W_TAG}sdt":
+                sdt_content = child.find(f"{W_TAG}sdtContent")
+                if sdt_content is not None:
+                    _collect(sdt_content)
+            # Explicitly skip <w:tbl> so metadata banner tables are not read as spoken paragraphs
+
+    _collect(body)
+    return paragraphs
+
+
 def parse_docx_bytes(data: bytes, filename: str = "script.docx") -> ScriptParseResult:
     """
     Parse a .docx e-learning script directly via zipfile + xml.etree.ElementTree.
-    Locates tables containing a 'Script' column (case-insensitive) and extracts only
-    dialogue cells from that column, skipping metadata tables, notes above tables,
-    non-Script columns, and section divider banner rows.
+    Automatic layout detection:
+      1. VSB / Table layout: locates multi-row tables with a 'Script' column header
+         (case-insensitive) and extracts only dialogue cells, skipping metadata tables,
+         voice-actor notes, other columns, and section divider banners.
+      2. Talking-Head / Narrative layout: when no multi-row dialogue/narration table is
+         present (or only a 1-2 row metadata banner table), extracts spoken paragraphs
+         from the document body while filtering out video title banners, section headers
+         (Hook, Body, Wrap-Up, etc.), stage directions, and short Word headings.
     """
     try:
         zf = zipfile.ZipFile(io.BytesIO(data))
@@ -571,7 +679,8 @@ def parse_docx_bytes(data: bytes, filename: str = "script.docx") -> ScriptParseR
 
     for tbl in tables:
         tr_elems = tbl.findall(f"{W_TAG}tr")
-        if not tr_elems:
+        # Require a multi-row table (skip 1-2 row metadata/title banners)
+        if len(tr_elems) <= 2:
             continue
 
         parsed_rows = [_parse_table_row(tr) for tr in tr_elems]
@@ -644,11 +753,46 @@ def parse_docx_bytes(data: bytes, filename: str = "script.docx") -> ScriptParseR
 
             extracted_rows.append(cell_text)
 
-    if tables_matched == 0:
-        warnings.append(
-            "No table with a 'Script' column header was found in this .docx file. "
-            "Verify that your script table includes a column titled 'Script'."
-        )
+    # Automatic layout detection: if no multi-row dialogue/narration table yielded dialogue,
+    # fall back to Talking-Head / Narrative paragraph extraction from <w:body>.
+    layout_mode = "vsb_table"
+    if tables_matched == 0 or not extracted_rows:
+        narrative_paragraphs: List[str] = []
+        narrative_skipped: List[str] = []
+
+        for p_elem in _iter_body_paragraphs(body):
+            p_text = _extract_paragraph_text(p_elem)
+            if not p_text:
+                continue
+            style_val = _get_paragraph_style(p_elem)
+
+            # Handle soft line breaks (<w:br/>) inside a paragraph so a header line
+            # above spoken text doesn't discard the spoken line
+            lines = [ln.strip() for ln in p_text.split("\n") if ln.strip()]
+            if len(lines) > 1:
+                kept_lines: List[str] = []
+                for ln in lines:
+                    if _is_non_spoken_narrative_line(ln, style_val=style_val):
+                        narrative_skipped.append(ln)
+                    else:
+                        kept_lines.append(ln)
+                if kept_lines:
+                    narrative_paragraphs.append(" ".join(kept_lines))
+            else:
+                if _is_non_spoken_narrative_line(lines[0], style_val=style_val):
+                    narrative_skipped.append(lines[0])
+                else:
+                    narrative_paragraphs.append(lines[0])
+
+        if narrative_paragraphs:
+            layout_mode = "talking_head"
+            extracted_rows = narrative_paragraphs
+            skipped_banners = narrative_skipped
+        else:
+            warnings.append(
+                "No dialogue table or spoken paragraphs were found in this .docx file. "
+                "Verify the script contains either a 'Script' table column or spoken narrative paragraphs."
+            )
 
     full_text = "\n\n".join(extracted_rows)
     tokens = tokenize_text(full_text)
@@ -659,6 +803,7 @@ def parse_docx_bytes(data: bytes, filename: str = "script.docx") -> ScriptParseR
         filename=filename,
         rows_extracted=len(extracted_rows),
         tables_matched=tables_matched,
+        layout_mode=layout_mode,
         skipped_banners=skipped_banners,
         warnings=warnings,
     )
@@ -2878,7 +3023,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
       <div>
         <div class="brand-title-row">
           <h1>VO Script QC Checker</h1>
-          <button type="button" class="version-pill" id="versionPill" aria-haspopup="dialog" title="About VO Script QC Checker">v1.0.1</button>
+          <button type="button" class="version-pill" id="versionPill" aria-haspopup="dialog" title="About VO Script QC Checker">v1.0.2</button>
         </div>
         <div class="brand-sub">Offline e-learning voiceover accuracy verification powered by faster-whisper</div>
       </div>
@@ -2896,7 +3041,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
       <div class="modal-logo">VO</div>
       <h2 class="modal-title" id="aboutModalTitle">VO Script QC Checker</h2>
       <p class="modal-subtitle">Local AI-assisted voiceover &amp; script validation tool</p>
-      <div class="modal-version">Version 1.0.1 · Build 02</div>
+      <div class="modal-version">Version 1.0.2 · Build 03</div>
       <div class="modal-credits">
         <div><strong>Developed by Praveen Nu</strong></div>
         <div class="org">Ansrsource India Pvt Ltd</div>
@@ -3239,9 +3384,14 @@ INDEX_HTML = r"""<!DOCTYPE html>
         state.parsedScript = data;
         $("scriptDropzone").classList.add("loaded");
         $("scriptDropTitle").textContent = file.name;
-        const rowInfo = data.source_type === "docx"
-          ? `${data.rows_extracted} dialogue row${data.rows_extracted === 1 ? "" : "s"} extracted · ${data.word_count} words`
-          : `${data.word_count} words`;
+        let rowInfo = `${data.word_count} words`;
+        if (data.source_type === "docx") {
+          if (data.layout_mode === "talking_head") {
+            rowInfo = `${data.rows_extracted} spoken paragraph${data.rows_extracted === 1 ? "" : "s"} extracted · ${data.word_count} words (Talking-Head Script)`;
+          } else {
+            rowInfo = `${data.rows_extracted} dialogue row${data.rows_extracted === 1 ? "" : "s"} extracted · ${data.word_count} words`;
+          }
+        }
         $("scriptDropSub").textContent = `${formatBytes(file.size)} · ${rowInfo}`;
 
         if (data.warnings && data.warnings.length > 0) {
@@ -3250,10 +3400,17 @@ INDEX_HTML = r"""<!DOCTYPE html>
         }
 
         $("scriptWordCountChip").textContent = `${data.word_count} words`;
-        $("scriptPreviewSummary").textContent = "Preview extracted script text";
+        $("scriptPreviewSummary").textContent =
+          data.layout_mode === "talking_head"
+            ? "Preview extracted spoken paragraphs (Talking-Head Script)"
+            : "Preview extracted script text";
         $("scriptPreviewText").textContent = data.text || "(No script text extracted)";
         if (data.skipped_banners && data.skipped_banners.length > 0) {
-          $("scriptBannersNote").textContent = "Skipped section banners: " + data.skipped_banners.join(", ");
+          const skipLbl =
+            data.layout_mode === "talking_head"
+              ? "Excluded headers & cues: "
+              : "Skipped section banners: ";
+          $("scriptBannersNote").textContent = skipLbl + data.skipped_banners.join(" · ");
           $("scriptBannersNote").classList.remove("hidden");
         } else {
           $("scriptBannersNote").classList.add("hidden");

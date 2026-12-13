@@ -170,12 +170,71 @@ def build_sample_elearning_docx() -> bytes:
     return buf.getvalue()
 
 
+def _w_p_styled(text: str, style: str = "") -> str:
+    ppr = f'<w:pPr><w:pStyle w:val="{style}"/></w:pPr>' if style else ""
+    return f'<w:p>{ppr}<w:r><w:t xml:space="preserve">{text}</w:t></w:r></w:p>'
+
+
+def build_sample_talking_head_docx() -> bytes:
+    """
+    Build a realistic Talking-Head / Narrative .docx script with:
+    - A 2-row metadata banner table at the top (should be ignored)
+    - Top title banner: '(WHY) VIDEO | A Day in the Life of an Azure Databricks Data Engineer (4 min)'
+    - Standalone section labels (Hook, Body, Wrap-Up, Key Takeaways, CTA, B-Roll, Visual, Notes)
+    - Stage directions ([Cut to B-roll], (Pause))
+    - Short Word Heading without terminal punctuation ('Morning Workflow')
+    - Spoken paragraphs including a short sentence with terminal punctuation ("It's the data.")
+    """
+    banner_table = (
+        "<w:tbl>"
+        + _w_tr([_w_tc([_w_p("Course")]), _w_tc([_w_p("Azure Databricks Fundamentals")])])
+        + _w_tr([_w_tc([_w_p("Video Code")]), _w_tc([_w_p("ADB-TH-01")])])
+        + "</w:tbl>"
+    )
+
+    body_paragraphs = "".join(
+        [
+            _w_p_styled("(WHY) VIDEO | A Day in the Life of an Azure Databricks Data Engineer (4 min)", "Title"),
+            _w_p_styled("Hook", "Heading2"),
+            _w_p("Ever wonder what actually keeps modern AI teams moving fast?"),
+            _w_p("It\u2019s the data."),
+            _w_p("[Cut to B-roll]"),
+            _w_p_styled("Body", "Heading2"),
+            _w_p_styled("Morning Workflow", "Heading3"),
+            _w_p("Every morning, a data engineer checks incoming pipelines in Azure Databricks."),
+            _w_p("(Pause)"),
+            _w_p("Visual"),
+            _w_p("They validate bronze tables, refine silver transformations, and publish gold datasets for analytics."),
+            _w_p("B-Roll"),
+            _w_p("Notes"),
+            _w_p_styled("Wrap-Up", "Heading2"),
+            _w_p("Key Takeaways"),
+            _w_p("When your data foundation is reliable, every downstream dashboard and model becomes effortless."),
+            _w_p("CTA"),
+            _w_p("Let\u2019s dive into the workspace and see how it all fits together!"),
+        ]
+    )
+
+    doc_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        f"<w:body>{banner_table}{body_paragraphs}</w:body>"
+        "</w:document>"
+    )
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("word/document.xml", doc_xml.encode("utf-8"))
+    return buf.getvalue()
+
+
 class TestVOScriptQCChecker(unittest.TestCase):
     def test_docx_parser_extracts_only_script_dialogue(self) -> None:
         docx_bytes = build_sample_elearning_docx()
         parsed = vc.parse_docx_bytes(docx_bytes, filename="CS-101_Script.docx")
 
         self.assertEqual(parsed.tables_matched, 1)
+        self.assertEqual(parsed.layout_mode, "vsb_table")
         self.assertEqual(parsed.rows_extracted, 4)
         self.assertEqual(parsed.warnings, [])
 
@@ -204,6 +263,69 @@ class TestVOScriptQCChecker(unittest.TestCase):
         self.assertIn("Click Settings, then choose Security Policies", parsed.text)
         self.assertIn("see you in the next module!", parsed.text)
         self.assertGreater(parsed.word_count, 40)
+
+    def test_talking_head_docx_parser_extracts_spoken_paragraphs(self) -> None:
+        docx_bytes = build_sample_talking_head_docx()
+        parsed = vc.parse_docx_bytes(docx_bytes, filename="ADB-TH-01_TalkingHead.docx")
+
+        self.assertEqual(parsed.tables_matched, 0)
+        self.assertEqual(parsed.layout_mode, "talking_head")
+        self.assertEqual(parsed.rows_extracted, 6)
+        self.assertEqual(parsed.warnings, [])
+
+        # Non-spoken titles, section labels, stage directions, short headings, and metadata table must be excluded
+        for forbidden in [
+            "(WHY) VIDEO",
+            "(4 min)",
+            "Azure Databricks Fundamentals",
+            "ADB-TH-01",
+            "Hook",
+            "Body",
+            "Wrap-Up",
+            "Key Takeaways",
+            "CTA",
+            "B-Roll",
+            "Visual",
+            "Notes",
+            "[Cut to B-roll]",
+            "(Pause)",
+            "Morning Workflow",
+        ]:
+            self.assertNotIn(forbidden, parsed.text)
+
+        # All genuine spoken paragraphs (including short sentence "It's the data.") must be preserved
+        self.assertIn("Ever wonder what actually keeps modern AI teams moving fast?", parsed.text)
+        self.assertIn("It's the data.", parsed.text)
+        self.assertIn("Every morning, a data engineer checks incoming pipelines in Azure Databricks.", parsed.text)
+        self.assertIn("bronze tables, refine silver transformations, and publish gold datasets", parsed.text)
+        self.assertIn("When your data foundation is reliable", parsed.text)
+        self.assertIn("Let's dive into the workspace and see how it all fits together!", parsed.text)
+
+        # Verify /api/parse-script reports talking_head layout_mode cleanly
+        boundary = "----VOQCTalkingHeadBoundary"
+        multipart_body = (
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="script_file"; filename="talking_head.docx"\r\n'
+            "Content-Type: application/vnd.openxmlformats-officedocument.wordprocessingml.document\r\n\r\n"
+        ).encode("utf-8") + docx_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
+
+        status, _, body = self._invoke_handler(
+            "POST",
+            "/api/parse-script",
+            body=multipart_body,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        )
+        self.assertEqual(status, 200)
+        api_res = json.loads(body.decode("utf-8"))
+        self.assertEqual(api_res["layout_mode"], "talking_head")
+        self.assertEqual(api_res["rows_extracted"], 6)
+        self.assertIn("It's the data.", api_res["text"])
+        self.assertGreater(len(api_res["skipped_banners"]), 8)
+
+        # Verify UI contains the Talking-Head Script extraction badge string
+        status, _, html_body = self._invoke_handler("GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn("Talking-Head Script", html_body.decode("utf-8"))
 
     def test_normalization_and_exact_match(self) -> None:
         script_tokens = vc.tokenize_text("Hello, world! Don\u2019t forget real-time QC checks.")
@@ -464,16 +586,16 @@ class TestVOScriptQCChecker(unittest.TestCase):
         self.assertEqual(status, 200)
         html_text = body.decode("utf-8")
 
-        # Version pill next to header title (v1.0.1)
+        # Version pill next to header title (v1.0.2)
         self.assertIn('id="versionPill"', html_text)
-        self.assertIn(">v1.0.1<", html_text)
+        self.assertIn(">v1.0.2<", html_text)
         # Hidden About modal dialog with required metadata & credits
         self.assertIn('id="aboutModal"', html_text)
         self.assertIn("display: none;", html_text)
         self.assertIn("rgba(0, 0, 0, 0.55)", html_text)
         self.assertIn("VO Script QC Checker", html_text)
         self.assertIn("Local AI-assisted voiceover &amp; script validation tool", html_text)
-        self.assertIn("Version 1.0.1 · Build 02", html_text)
+        self.assertIn("Version 1.0.2 · Build 03", html_text)
         self.assertIn("Developed by Praveen Nu", html_text)
         self.assertIn("Ansrsource India Pvt Ltd", html_text)
         self.assertIn('id="aboutCloseBtn"', html_text)
